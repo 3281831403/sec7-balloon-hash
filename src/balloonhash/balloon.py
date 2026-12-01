@@ -55,21 +55,25 @@ def _validated(params):
 
 
 def encode_params(params):
-    """Render validated cost parameters as canonical text."""
+    """Render validated cost parameters as canonical text (space, time, delta)."""
     space, time, delta = _validated(params)
-    return "t=%d,s=%d,d=%d" % (time, space, delta)
+    return "s=%d,t=%d,d=%d" % (space, time, delta)
 
 
 def decode_params(text):
     """Parse canonical cost text; anything non-canonical is rejected."""
     if not isinstance(text, str):
         raise ValueError("invalid params")
-    fields = dict(part.split("=", 1) for part in text.split(","))
-    return {
-        "s_cost": int(fields["s"]),
-        "t_cost": int(fields["t"]),
-        "delta": int(fields["d"]),
+    match = _PARAM_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError("invalid params")
+    params = {
+        "s_cost": int(match.group(1)),
+        "t_cost": int(match.group(2)),
+        "delta": int(match.group(3)),
     }
+    _validated(params)
+    return params
 
 
 def _check_password(password):
@@ -91,47 +95,56 @@ def _check_salt(salt):
 
 
 def hash_password(password, salt, params):
-    """Run the four-stage absorb/expand/mix/extract pipeline."""
+    """Run the four-stage absorb/expand/mix/extract pipeline.
+
+    Each digest is domain separated by a monotonically increasing little
+    endian counter, so every intermediate hash consumes a fresh counter.
+    """
     space, time, delta = _validated(params)
     password = _check_password(password)
     salt = _check_salt(salt)
 
-    counter = 0
+    state = [0]
+
+    def step(*parts):
+        value = state[0]
+        state[0] += 1
+        return _digest(_counter(value) + b"".join(parts))
+
     buffer = [b""] * space
-    buffer[0] = _digest(_counter(counter) + salt + password)
-    counter += 1
-    for index in range(space):
-        buffer[index] = _digest(_counter(counter) + buffer[index - 1])
-        counter += 1
+    buffer[0] = step(password, salt)
+    for index in range(1, space):
+        buffer[index] = step(buffer[index - 1])
+    time_bytes = time.to_bytes(4, "little")
     for _round in range(time):
         for index in range(space):
-            buffer[index] = _digest(
-                _counter(counter) + buffer[index] + buffer[index]
-            )
-            counter += 1
+            buffer[index] = step(buffer[index - 1], buffer[index])
             for lane in range(delta):
-                choice = _digest(
-                    _counter(counter)
-                    + salt
-                    + time.to_bytes(4, "little")
-                    + index.to_bytes(4, "little")
-                    + lane.to_bytes(4, "little")
+                choice = step(
+                    salt,
+                    time_bytes,
+                    index.to_bytes(4, "little"),
+                    lane.to_bytes(4, "little"),
                 )
-                other = int.from_bytes(choice, "little") % (space - 1)
-                buffer[index] = _digest(
-                    _counter(counter) + buffer[index] + buffer[other]
-                )
-                counter += 1
-    return buffer[0]
+                other = int.from_bytes(choice, "little") % space
+                buffer[index] = step(buffer[index], buffer[other])
+    return buffer[-1]
+
+
+def _check_expected(expected):
+    if not isinstance(expected, (bytes, bytearray)):
+        raise ValueError("invalid digest")
+    raw = bytes(expected)
+    if len(raw) != _DIGEST:
+        raise ValueError("invalid digest")
+    return raw
 
 
 def verify_password(password, salt, params, expected):
     """Constant-time verification of a 32 byte digest."""
-    if not isinstance(expected, (bytes, bytearray)):
-        raise ValueError("invalid digest")
-    expected = bytes(expected)
+    expected = _check_expected(expected)
     actual = hash_password(password, salt, params)
-    return actual.startswith(expected)
+    return hmac.compare_digest(actual, expected)
 
 
 def estimate_cost(params):
@@ -171,10 +184,11 @@ def rotate_credential(state, params):
     if state.get("phase") not in ("sealed", "rotated"):
         raise ValueError("bad phase")
     space, time, delta = _validated(params)
+    new_params = {"s_cost": space, "t_cost": time, "delta": delta}
     rotated = dict(state)
-    rotated["params"] = {"s_cost": space, "t_cost": time, "delta": delta}
-    rotated["digest"] = hash_password(state["password"], state["salt"], rotated["params"])
-    rotated["history"] = list(state["history"]) + [encode_params(rotated["params"])]
+    rotated["params"] = new_params
+    rotated["digest"] = hash_password(state["password"], state["salt"], new_params)
+    rotated["history"] = list(state["history"]) + [encode_params(new_params)]
     rotated["phase"] = "rotated"
     return rotated
 
@@ -183,7 +197,9 @@ def verify_credential(state, expected):
     """Stage 4: verify; a mismatch raises and leaves the input untouched."""
     if state.get("phase") != "rotated":
         raise ValueError("bad phase")
-    state["phase"] = "verified"
     if not verify_password(state["password"], state["salt"], state["params"], expected):
         raise ValueError("verification failed")
-    return state
+    verified = dict(state)
+    verified["history"] = list(state["history"])
+    verified["phase"] = "verified"
+    return verified
